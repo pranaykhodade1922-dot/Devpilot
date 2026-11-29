@@ -13,6 +13,7 @@ import { parseSourceCode } from './parser.js';
 import { analyzeSourceFile } from './analyzer.js';
 import { BUILT_IN_SAST_RULES } from './rules/index.js';
 import type { SkippedFileRecord } from '../secret/types.js';
+import { sanitizeErrorMessage } from '../../utils/sanitizer.js';
 
 export const SAST_TARGET_EXTENSIONS = new Set([
   '.js',
@@ -139,6 +140,18 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
     return SAST_TARGET_EXTENSIONS.has(ext);
   });
 
+  // Filter crawl error-skipped files down strictly to supported JavaScript/TypeScript source files
+  const sastErrorSkipped = crawl.errorSkipped.filter((s) => {
+    const ext = path.extname(s.filePath).toLowerCase();
+    return SAST_TARGET_EXTENSIONS.has(ext);
+  });
+
+  // Filter crawl intentionally excluded files down to JS/TS files or excluded directories
+  const sastIntentionallyExcluded = crawl.intentionallyExcluded.filter((s) => {
+    const ext = path.extname(s.filePath).toLowerCase();
+    return SAST_TARGET_EXTENSIONS.has(ext) || s.reason === 'EXCLUDED_DIRECTORY';
+  });
+
   safeEmitProgress(options.onProgress, {
     stage: 'discovery',
     status: 'completed',
@@ -148,17 +161,27 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
     metadata: {
       eligibleFilesCount: crawl.eligibleFiles.length,
       sastFilesCount: sastFiles.length,
-      errorSkippedCount: crawl.errorSkipped.length,
-      intentionalSkippedCount: crawl.intentionallyExcluded.length
+      errorSkippedCount: sastErrorSkipped.length,
+      intentionalSkippedCount: sastIntentionallyExcluded.length
     }
   });
 
   if (sastFiles.length === 0) {
-    const skippedFiles: SkippedFileRecord[] = [...crawl.intentionallyExcluded, ...crawl.errorSkipped];
+    const skippedFiles: SkippedFileRecord[] = [...sastIntentionallyExcluded, ...sastErrorSkipped];
     const errorSkippedCount = skippedFiles.filter((s) => !s.isIntentionallyExcluded).length;
     const intentionalSkippedCount = skippedFiles.filter((s) => s.isIntentionallyExcluded).length;
     const durationMs = Date.now() - startTime;
     const scanStatus = computeSastScanStatus(0, false, errorSkippedCount);
+
+    let unreadableCount = 0;
+    let oversizedCount = 0;
+    for (const s of sastErrorSkipped) {
+      if (s.reason === 'TOO_LARGE') {
+        oversizedCount++;
+      } else if (s.reason === 'PERMISSION_DENIED' || s.reason === 'READ_ERROR' || s.reason === 'ENCODING_ERROR') {
+        unreadableCount++;
+      }
+    }
 
     safeEmitProgress(options.onProgress, {
       stage: 'completed',
@@ -188,6 +211,10 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
         errorSkippedCount,
         intentionalSkippedCount,
         hasSyntaxErrors: false,
+        scannedFilesCount: 0,
+        syntaxErrorCount: 0,
+        unreadableCount,
+        oversizedCount,
         durationMs
       },
       findings: []
@@ -205,9 +232,23 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
   });
 
   const allFindings: SecurityFinding[] = [];
-  const skippedFiles: SkippedFileRecord[] = [...crawl.intentionallyExcluded, ...crawl.errorSkipped];
+  const skippedFiles: SkippedFileRecord[] = [...sastIntentionallyExcluded, ...sastErrorSkipped];
   let totalLines = 0;
   let hasSyntaxErrors = false;
+  let successfullyScannedCount = 0;
+  let syntaxErrorCount = 0;
+  let unreadableCount = 0;
+  let oversizedCount = 0;
+
+  for (const s of sastErrorSkipped) {
+    if (s.reason === 'TOO_LARGE') {
+      oversizedCount++;
+    } else if (s.reason === 'PERMISSION_DENIED' || s.reason === 'READ_ERROR' || s.reason === 'ENCODING_ERROR') {
+      unreadableCount++;
+    }
+  }
+
+  const scannedFilePaths: string[] = [];
 
   for (let idx = 0; idx < sastFiles.length; idx++) {
     const filePath = sastFiles[idx]!;
@@ -217,15 +258,18 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
     try {
       content = await fs.promises.readFile(filePath, 'utf8');
     } catch (err: any) {
+      const isPermission = err?.code === 'EACCES' || err?.code === 'EPERM';
+      unreadableCount++;
       skippedFiles.push({
         filePath: relPath,
-        reason: 'READ_ERROR',
+        reason: isPermission ? 'PERMISSION_DENIED' : 'READ_ERROR',
         isIntentionallyExcluded: false,
-        details: err?.message ?? 'I/O failure reading source file'
+        details: sanitizeErrorMessage(err, rootDir)
       });
       continue;
     }
 
+    successfullyScannedCount++;
     const lines = content.split(/\r?\n/);
     totalLines += lines.length;
 
@@ -234,12 +278,15 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
 
     if (parseResult.hasErrors) {
       hasSyntaxErrors = true;
+      syntaxErrorCount++;
       skippedFiles.push({
         filePath: relPath,
         reason: 'PARTIAL_ANALYSIS',
         isIntentionallyExcluded: false,
         details: `Recoverable syntax diagnostics: ${parseResult.diagnostics.slice(0, 3).join('; ')}`
       });
+    } else {
+      scannedFilePaths.push(relPath);
     }
 
     // Analyze AST for findings (even on partial AST recovery)
@@ -274,7 +321,7 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
     status: 'completed',
     completed: sastFiles.length,
     total: sastFiles.length,
-    message: `Analyzed ${sastFiles.length} files (${totalLines} lines)`
+    message: `Analyzed ${successfullyScannedCount} files (${totalLines} lines)`
   });
 
   const severityCounts: Record<SeverityLevel, number> = {
@@ -301,7 +348,7 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
   const durationMs = Date.now() - startTime;
 
   const summary: SastScanSummary = {
-    totalFilesScanned: sastFiles.length,
+    totalFilesScanned: successfullyScannedCount,
     totalLinesScanned: totalLines,
     findingsCount: allFindings.length,
     severityCounts,
@@ -310,6 +357,11 @@ export async function scanSast(options: SastScanOptions = {}): Promise<SastScanR
     errorSkippedCount,
     intentionalSkippedCount,
     hasSyntaxErrors,
+    scannedFilesCount: successfullyScannedCount,
+    syntaxErrorCount,
+    unreadableCount,
+    oversizedCount,
+    scannedFilePaths,
     durationMs
   };
 

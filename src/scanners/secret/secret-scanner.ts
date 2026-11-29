@@ -7,11 +7,13 @@ import type {
   SecretScanResult,
   SecretScanSummary,
   SecretScanStatus,
-  SecretRule
+  SecretRule,
+  SkippedFileRecord
 } from './types.js';
 import { BUILT_IN_RULES, evaluateLineRules } from './rules.js';
 import { maskSecret, redactSecretFromLine, redactPrivateKeyBlocks } from './masking.js';
 import { crawlProjectFiles } from './file-crawler.js';
+import { sanitizeErrorMessage } from '../../utils/sanitizer.js';
 
 /**
  * Maps a secret match to a unified SecurityFinding object.
@@ -60,14 +62,29 @@ export async function scanFileForSecrets(
   filePath: string,
   rootDir: string,
   rules: SecretRule[] = BUILT_IN_RULES
-): Promise<{ findings: SecurityFinding[]; lineCount: number }> {
+): Promise<{ findings: SecurityFinding[]; lineCount: number; error?: SkippedFileRecord }> {
   const relPath = path.relative(rootDir, filePath).replace(/\\/g, '/');
   let rawContent: string;
 
   try {
     rawContent = await fs.promises.readFile(filePath, 'utf8');
-  } catch {
-    return { findings: [], lineCount: 0 };
+  } catch (err: any) {
+    const isPermission = err?.code === 'EACCES' || err?.code === 'EPERM';
+    return {
+      findings: [],
+      lineCount: 0,
+      error: {
+        filePath: relPath,
+        reason: isPermission ? 'PERMISSION_DENIED' : 'READ_ERROR',
+        isIntentionallyExcluded: false,
+        details: sanitizeErrorMessage(err, rootDir)
+      }
+    };
+  }
+
+  // Strip UTF-8 BOM if present
+  if (rawContent.charCodeAt(0) === 0xfeff) {
+    rawContent = rawContent.slice(1);
   }
 
   // Pre-process multiline private-key blocks so body bytes cannot appear in any line evidence
@@ -236,12 +253,24 @@ export async function scanSecrets(
 
   // 2. Scan eligible text files
   const allFindings: SecurityFinding[] = [];
+  const inScanErrors: SkippedFileRecord[] = [];
+  let successfullyScannedCount = 0;
   let totalLinesScanned = 0;
 
   if (crawl.eligibleFiles.length === 0) {
     const allSkipped = [...crawl.intentionallyExcluded, ...crawl.errorSkipped];
     const durationMs = Date.now() - startTime;
     const scanStatus = computeSecretScanStatus(0, crawl.errorSkipped.length);
+
+    let unreadableCount = 0;
+    let oversizedCount = 0;
+    for (const s of crawl.errorSkipped) {
+      if (s.reason === 'TOO_LARGE') {
+        oversizedCount++;
+      } else if (s.reason === 'PERMISSION_DENIED' || s.reason === 'READ_ERROR' || s.reason === 'ENCODING_ERROR') {
+        unreadableCount++;
+      }
+    }
 
     safeEmitProgress(options.onProgress, {
       stage: 'completed',
@@ -269,6 +298,9 @@ export async function scanSecrets(
         skippedFiles: allSkipped,
         errorSkippedCount: crawl.errorSkipped.length,
         intentionalSkippedCount: crawl.intentionallyExcluded.length,
+        scannedFilesCount: 0,
+        unreadableCount,
+        oversizedCount,
         durationMs
       },
       findings: []
@@ -285,12 +317,20 @@ export async function scanSecrets(
     }
   });
 
+  const scannedFilePaths: string[] = [];
+
   for (let idx = 0; idx < crawl.eligibleFiles.length; idx++) {
     const file = crawl.eligibleFiles[idx]!;
     const relFile = path.relative(rootDir, file).replace(/\\/g, '/');
-    const { findings, lineCount } = await scanFileForSecrets(file, rootDir, rules);
-    allFindings.push(...findings);
-    totalLinesScanned += lineCount;
+    const { findings, lineCount, error } = await scanFileForSecrets(file, rootDir, rules);
+    if (error) {
+      inScanErrors.push(error);
+    } else {
+      successfullyScannedCount++;
+      scannedFilePaths.push(relFile);
+      allFindings.push(...findings);
+      totalLinesScanned += lineCount;
+    }
 
     safeEmitProgress(options.onProgress, {
       stage: 'scanning',
@@ -313,7 +353,7 @@ export async function scanSecrets(
     status: 'completed',
     completed: crawl.eligibleFiles.length,
     total: crawl.eligibleFiles.length,
-    message: `Scanned ${crawl.eligibleFiles.length} files (${totalLinesScanned} lines)`
+    message: `Scanned ${successfullyScannedCount} files (${totalLinesScanned} lines)`
   });
 
   // 3. Compute severity breakdowns
@@ -329,19 +369,34 @@ export async function scanSecrets(
     severityCounts[f.severity] = (severityCounts[f.severity] ?? 0) + 1;
   }
 
-  const allSkipped = [...crawl.intentionallyExcluded, ...crawl.errorSkipped];
-  const scanStatus = computeSecretScanStatus(allFindings.length, crawl.errorSkipped.length);
+  const allSkipped = [...crawl.intentionallyExcluded, ...crawl.errorSkipped, ...inScanErrors];
+  const totalErrorSkipped = crawl.errorSkipped.length + inScanErrors.length;
+  const scanStatus = computeSecretScanStatus(allFindings.length, totalErrorSkipped);
   const durationMs = Date.now() - startTime;
 
+  let unreadableCount = 0;
+  let oversizedCount = 0;
+  for (const s of [...crawl.errorSkipped, ...inScanErrors]) {
+    if (s.reason === 'TOO_LARGE') {
+      oversizedCount++;
+    } else if (s.reason === 'PERMISSION_DENIED' || s.reason === 'READ_ERROR' || s.reason === 'ENCODING_ERROR') {
+      unreadableCount++;
+    }
+  }
+
   const summary: SecretScanSummary = {
-    totalFilesScanned: crawl.eligibleFiles.length,
+    totalFilesScanned: successfullyScannedCount,
     totalLinesScanned,
     findingsCount: allFindings.length,
     severityCounts,
     scanStatus,
     skippedFiles: allSkipped,
-    errorSkippedCount: crawl.errorSkipped.length,
+    errorSkippedCount: totalErrorSkipped,
     intentionalSkippedCount: crawl.intentionallyExcluded.length,
+    scannedFilesCount: successfullyScannedCount,
+    unreadableCount,
+    oversizedCount,
+    scannedFilePaths,
     durationMs
   };
 

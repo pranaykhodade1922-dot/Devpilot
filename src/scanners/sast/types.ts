@@ -70,6 +70,16 @@ export interface SastScanSummary {
   intentionalSkippedCount: number;
   durationMs: number;
   hasSyntaxErrors?: boolean;
+  /** Count of eligible files successfully read and scanned */
+  scannedFilesCount?: number;
+  /** Count of files with syntax or parse errors */
+  syntaxErrorCount?: number;
+  /** Count of files unreadable due to I/O or permission errors */
+  unreadableCount?: number;
+  /** Count of files skipped due to exceeding max file size limit */
+  oversizedCount?: number;
+  /** Relative paths of source files successfully read and analyzed */
+  scannedFilePaths?: string[];
 }
 
 export interface SastScanResult {

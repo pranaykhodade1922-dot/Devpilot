@@ -43,6 +43,10 @@ export interface SkippedFileRecord {
   isIntentionallyExcluded: boolean;
   /** Human-readable explanation or error message */
   details?: string;
+  /** File size in bytes if available */
+  fileSize?: number;
+  /** Configured maximum file size threshold in bytes if skipped due to size */
+  maxFileSize?: number;
 }
 
 /**
@@ -193,6 +197,14 @@ export interface SecretScanSummary {
   intentionalSkippedCount: number;
   /** Total scan duration in milliseconds */
   durationMs: number;
+  /** Count of eligible files successfully read and scanned */
+  scannedFilesCount?: number;
+  /** Count of files unreadable due to I/O or permission errors */
+  unreadableCount?: number;
+  /** Count of files skipped due to exceeding max file size limit */
+  oversizedCount?: number;
+  /** Relative paths of eligible files successfully read and scanned */
+  scannedFilePaths?: string[];
   /** Error message if scanStatus is FAILED */
   errorMessage?: string;
 }

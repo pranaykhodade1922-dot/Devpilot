@@ -1,5 +1,5 @@
 /**
- * Zero-leak secret masking and redaction utilities.
+ * Strict secret masking and redaction utilities.
  *
  * CRITICAL SECURITY INVARIANT:
  * Raw secret values MUST NEVER appear in finding evidence, terminal output,

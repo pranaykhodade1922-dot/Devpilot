@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SkippedFileRecord } from './types.js';
+import { sanitizeErrorMessage } from '../../utils/sanitizer.js';
 
 /**
  * Directories that should be skipped unconditionally by default.
@@ -312,7 +313,7 @@ export async function crawlProjectFiles(options: FileCrawlerOptions): Promise<Cr
       filePath: rootDir,
       reason: 'PERMISSION_DENIED',
       isIntentionallyExcluded: false,
-      details: err instanceof Error ? err.message : String(err)
+      details: sanitizeErrorMessage(err, rootDir)
     });
     return { eligibleFiles, intentionallyExcluded, errorSkipped };
   }
@@ -337,19 +338,19 @@ export async function crawlProjectFiles(options: FileCrawlerOptions): Promise<Cr
     try {
       entries = await fs.promises.readdir(currentDir, { withFileTypes: true });
     } catch (err) {
-      const relPath = path.relative(rootDir, currentDir) || '.';
+      const relPath = (path.relative(rootDir, currentDir) || '.').replace(/\\/g, '/');
       errorSkipped.push({
         filePath: relPath,
         reason: 'PERMISSION_DENIED',
         isIntentionallyExcluded: false,
-        details: err instanceof Error ? err.message : String(err)
+        details: sanitizeErrorMessage(err, rootDir)
       });
       return;
     }
 
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
-      const relPath = path.relative(rootDir, fullPath);
+      const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
 
       // Traversal safety: prevent traversing outside rootDir using robust relative containment
       if (!isPathContainedWithin(fullPath, rootDir)) {
@@ -446,21 +447,26 @@ export async function crawlProjectFiles(options: FileCrawlerOptions): Promise<Cr
         try {
           stat = await fs.promises.stat(fullPath);
         } catch (err) {
+          const isPermission = (err as { code?: string })?.code === 'EACCES' || (err as { code?: string })?.code === 'EPERM';
           errorSkipped.push({
             filePath: relPath,
-            reason: 'READ_ERROR',
+            reason: isPermission ? 'PERMISSION_DENIED' : 'READ_ERROR',
             isIntentionallyExcluded: false,
-            details: err instanceof Error ? err.message : String(err)
+            details: sanitizeErrorMessage(err, rootDir)
           });
           continue;
         }
 
         if (stat.size > maxFileSize) {
+          const sizeMb = (stat.size / (1024 * 1024)).toFixed(2);
+          const limitMb = (maxFileSize / (1024 * 1024)).toFixed(2);
           errorSkipped.push({
             filePath: relPath,
             reason: 'TOO_LARGE',
             isIntentionallyExcluded: false,
-            details: `File size (${stat.size} bytes) exceeds limit of ${maxFileSize} bytes`
+            details: `File size (${sizeMb} MB, ${stat.size} bytes) exceeds limit of ${limitMb} MB (${maxFileSize} bytes)`,
+            fileSize: stat.size,
+            maxFileSize
           });
           continue;
         }

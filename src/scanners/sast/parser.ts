@@ -39,9 +39,15 @@ export function getScriptKindForPath(filePath: string): ts.ScriptKind {
 export function parseSourceCode(filePath: string, content: string): ParseResult {
   const scriptKind = getScriptKindForPath(filePath);
 
+  // Strip UTF-8 BOM if present
+  let sourceText = content;
+  if (sourceText.charCodeAt(0) === 0xfeff) {
+    sourceText = sourceText.slice(1);
+  }
+
   const sourceFile = ts.createSourceFile(
     filePath,
-    content,
+    sourceText,
     ts.ScriptTarget.Latest,
     /* setParentNodes */ true,
     scriptKind
@@ -52,10 +58,12 @@ export function parseSourceCode(filePath: string, content: string): ParseResult 
   const hasErrors = parseDiagnostics.length > 0;
 
   const diagnostics = parseDiagnostics.map((d: ts.Diagnostic) => {
-    if (typeof d.messageText === 'string') {
-      return d.messageText;
+    const rawMsg = typeof d.messageText === 'string' ? d.messageText : d.messageText.messageText;
+    if (d.file && typeof d.start === 'number') {
+      const { line, character } = d.file.getLineAndCharacterOfPosition(d.start);
+      return `Line ${line + 1}:${character + 1} - ${rawMsg}`;
     }
-    return d.messageText.messageText;
+    return rawMsg;
   });
 
   return {

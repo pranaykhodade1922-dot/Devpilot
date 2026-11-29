@@ -6,7 +6,7 @@ import { SEVERITY_ORDER } from '../../core/finding.js';
 import { scanDependencies } from '../../scanners/dependency/dependency-scanner.js';
 import type { DependencyScanResult } from '../../scanners/dependency/types.js';
 import { scanSecrets } from '../../scanners/secret/secret-scanner.js';
-import type { SecretScanResult } from '../../scanners/secret/types.js';
+import type { SecretScanResult, SkippedFileReason } from '../../scanners/secret/types.js';
 import { scanSast } from '../../scanners/sast/sast-scanner.js';
 import type { SastScanResult } from '../../scanners/sast/types.js';
 import {
@@ -17,6 +17,7 @@ import {
 import { formatBanner } from '../ui/formatters.js';
 import { ProgressCoordinator } from '../ui/progress-coordinator.js';
 import { shouldUseColor } from '../ui/terminal.js';
+import { toRelativePosixPath, sanitizeErrorMessage } from '../../utils/sanitizer.js';
 
 export type ScannerExecutionStatus =
   | 'COMPLETED'
@@ -32,6 +33,43 @@ export interface ScannerStatusSummary {
   durationMs: number;
 }
 
+export interface IncompleteFileRecord {
+  scanner: 'dependency' | 'secret' | 'sast' | 'crawler';
+  filePath: string;
+  reason: SkippedFileReason;
+  details?: string;
+  fileSize?: number;
+}
+
+export interface ScanCoverageSummary {
+  /** Total unique files discovered in project crawl */
+  totalDiscovered: number;
+  /** Unique files scanned across all applicable scanners with zero errors or incomplete coverage */
+  totalSuccessfullyScanned: number;
+  /** Files intentionally excluded by policy (e.g. .gitignore, non-target binary extensions) */
+  intentionallyExcludedCount: number;
+  /** Unique files that could not be scanned by any applicable scanner (e.g. oversized, permission denied) */
+  totalUnscannedFiles: number;
+  /** Unique files scanned by at least one scanner but with partial coverage or parse errors in another */
+  totalFilesWithPartialScannerCoverage: number;
+  /** Total diagnostic records for skipped or partially scanned files */
+  incompleteDiagnosticsCount: number;
+  /** Unique files with incomplete coverage (totalUnscannedFiles + totalFilesWithPartialScannerCoverage) */
+  incompleteUniqueFilesCount: number;
+  /** Total files that received scanning from at least one scanner (totalSuccessfullyScanned + totalFilesWithPartialScannerCoverage) */
+  totalScanned: number;
+  /** Total files that were unscanned or had partial coverage (totalUnscannedFiles + totalFilesWithPartialScannerCoverage) */
+  errorSkippedCount: number;
+  /** Count of files unreadable due to permissions or I/O */
+  unreadableCount: number;
+  /** Count of files skipped due to exceeding max file size limit */
+  oversizedCount: number;
+  /** Count of files with syntax or parse diagnostics */
+  partialAnalysisCount: number;
+  /** Detailed records for incomplete or partially analyzed files */
+  incompleteFiles: IncompleteFileRecord[];
+}
+
 export interface UnifiedScanSummary {
   projectName: string;
   projectRoot: string;
@@ -42,6 +80,7 @@ export interface UnifiedScanSummary {
   severityCounts: Record<SeverityLevel, number>;
   scanStatus: 'CLEAN' | 'VULNERABLE' | 'PARTIAL' | 'FAILED';
   durationMs: number;
+  coverage?: ScanCoverageSummary;
   scanners: {
     dependency: ScannerStatusSummary;
     secret: ScannerStatusSummary;
@@ -150,7 +189,9 @@ export async function runScan(
       });
       if (depResult.summary.scanStatus === 'FAILED') {
         depStatus = 'FAILED';
-        depMessage = depResult.summary.errorMessage ?? 'Dependency scan failed';
+        depMessage = depResult.summary.errorMessage
+          ? sanitizeErrorMessage(new Error(depResult.summary.errorMessage), targetDir)
+          : 'Dependency scan failed';
       } else if (depResult.summary.scanStatus === 'PARTIAL') {
         depStatus = 'PARTIAL';
         depMessage = 'Upstream advisory hydration was incomplete';
@@ -159,7 +200,7 @@ export async function runScan(
       }
     } catch (err) {
       depStatus = 'FAILED';
-      depMessage = err instanceof Error ? err.message : String(err);
+      depMessage = sanitizeErrorMessage(err, targetDir);
     }
   }
   const depDurationMs = Date.now() - depStart;
@@ -177,16 +218,25 @@ export async function runScan(
     });
     if (secResult.summary.scanStatus === 'FAILED') {
       secStatus = 'FAILED';
-      secMessage = secResult.summary.errorMessage ?? 'Secret scan failed';
+      secMessage = secResult.summary.errorMessage
+        ? sanitizeErrorMessage(new Error(secResult.summary.errorMessage), targetDir)
+        : 'Secret scan failed';
     } else if (secResult.summary.scanStatus === 'PARTIAL') {
       secStatus = 'PARTIAL';
-      secMessage = `${secResult.summary.errorSkippedCount} file(s) unreadable or exceeded size limit`;
+      const parts: string[] = [];
+      if (secResult.summary.oversizedCount) {
+        parts.push(`${secResult.summary.oversizedCount} oversized file(s)`);
+      }
+      if (secResult.summary.unreadableCount) {
+        parts.push(`${secResult.summary.unreadableCount} unreadable/permission-denied file(s)`);
+      }
+      secMessage = parts.length > 0 ? parts.join(', ') : `${secResult.summary.errorSkippedCount} file(s) incomplete`;
     } else {
       secStatus = 'COMPLETED';
     }
   } catch (err) {
     secStatus = 'FAILED';
-    secMessage = err instanceof Error ? err.message : String(err);
+    secMessage = sanitizeErrorMessage(err, targetDir);
   }
   const secDurationMs = Date.now() - secStart;
 
@@ -206,13 +256,23 @@ export async function runScan(
       sastMessage = 'SAST scanner failed to analyze source files';
     } else if (sastResult.summary.scanStatus === 'PARTIAL') {
       sastStatus = 'PARTIAL';
-      sastMessage = `${sastResult.summary.errorSkippedCount} file(s) had syntax or parse errors`;
+      const parts: string[] = [];
+      if (sastResult.summary.syntaxErrorCount) {
+        parts.push(`${sastResult.summary.syntaxErrorCount} file(s) with syntax/parse diagnostics`);
+      }
+      if (sastResult.summary.oversizedCount) {
+        parts.push(`${sastResult.summary.oversizedCount} oversized source file(s)`);
+      }
+      if (sastResult.summary.unreadableCount) {
+        parts.push(`${sastResult.summary.unreadableCount} unreadable source file(s)`);
+      }
+      sastMessage = parts.length > 0 ? parts.join(', ') : `${sastResult.summary.errorSkippedCount} file(s) incomplete`;
     } else {
       sastStatus = 'COMPLETED';
     }
   } catch (err) {
     sastStatus = 'FAILED';
-    sastMessage = err instanceof Error ? err.message : String(err);
+    sastMessage = sanitizeErrorMessage(err, targetDir);
   }
   const sastDurationMs = Date.now() - sastStart;
 
@@ -242,7 +302,145 @@ export async function runScan(
     severityCounts[f.severity] = (severityCounts[f.severity] ?? 0) + 1;
   }
 
-  // 6. Compute overall scan status and exit code
+  // 6. Compute coverage metrics across all scanners without double-counting
+  const incompleteFiles: IncompleteFileRecord[] = [];
+
+  if (secResult?.summary.skippedFiles) {
+    for (const s of secResult.summary.skippedFiles) {
+      if (!s.isIntentionallyExcluded) {
+        const safePath = toRelativePosixPath(s.filePath, targetDir);
+        incompleteFiles.push({
+          scanner: 'secret',
+          filePath: safePath,
+          reason: s.reason,
+          details: s.details ? sanitizeErrorMessage(new Error(s.details), targetDir) : undefined,
+          fileSize: s.fileSize
+        });
+      }
+    }
+  }
+
+  if (sastResult?.summary.skippedFiles) {
+    for (const s of sastResult.summary.skippedFiles) {
+      if (!s.isIntentionallyExcluded) {
+        const safePath = toRelativePosixPath(s.filePath, targetDir);
+        incompleteFiles.push({
+          scanner: 'sast',
+          filePath: safePath,
+          reason: s.reason,
+          details: s.details ? sanitizeErrorMessage(new Error(s.details), targetDir) : undefined,
+          fileSize: s.fileSize
+        });
+      }
+    }
+  }
+
+  const incompleteDiagnosticsCount = incompleteFiles.length;
+  const incompleteUniquePaths = new Set(incompleteFiles.map((inc) => inc.filePath));
+  const incompleteUniqueFilesCount = incompleteUniquePaths.size;
+
+  let unreadableCount = 0;
+  let oversizedCount = 0;
+  let partialAnalysisCount = 0;
+
+  for (const inc of incompleteFiles) {
+    if (inc.reason === 'TOO_LARGE') {
+      oversizedCount++;
+    } else if (inc.reason === 'PERMISSION_DENIED' || inc.reason === 'READ_ERROR' || inc.reason === 'ENCODING_ERROR') {
+      unreadableCount++;
+    } else if (inc.reason === 'PARTIAL_ANALYSIS' || inc.reason === 'PARSE_ERROR') {
+      partialAnalysisCount++;
+    }
+  }
+
+  // Track error paths and scanned paths per scanner
+  const secErrorPaths = new Set<string>();
+  if (secResult?.summary.skippedFiles) {
+    for (const s of secResult.summary.skippedFiles) {
+      if (!s.isIntentionallyExcluded) {
+        secErrorPaths.add(toRelativePosixPath(s.filePath, targetDir));
+      }
+    }
+  }
+
+  const sastErrorPaths = new Set<string>();
+  if (sastResult?.summary.skippedFiles) {
+    for (const s of sastResult.summary.skippedFiles) {
+      if (!s.isIntentionallyExcluded) {
+        sastErrorPaths.add(toRelativePosixPath(s.filePath, targetDir));
+      }
+    }
+  }
+
+  const secScannedPaths = new Set(
+    secResult?.summary.scannedFilePaths
+      ? secResult.summary.scannedFilePaths.map((p) => toRelativePosixPath(p, targetDir))
+      : []
+  );
+
+  const sastScannedPaths = new Set(
+    sastResult?.summary.scannedFilePaths
+      ? sastResult.summary.scannedFilePaths.map((p) => toRelativePosixPath(p, targetDir))
+      : []
+  );
+
+  // Partition unique incomplete files into:
+  // 1. totalFilesWithPartialScannerCoverage: at least one applicable scanner successfully analyzed it
+  // 2. totalUnscannedFiles: no applicable scanner successfully analyzed it
+  const partialCoveragePaths = new Set<string>();
+  const unscannedPaths = new Set<string>();
+
+  for (const safePath of incompleteUniquePaths) {
+    const scannedBySecret = secScannedPaths.has(safePath) ||
+      (!secErrorPaths.has(safePath) && (secResult?.summary.totalFilesScanned ?? 0) > 0);
+    const scannedBySast = sastScannedPaths.has(safePath) && !sastErrorPaths.has(safePath);
+
+    if (scannedBySecret || scannedBySast) {
+      partialCoveragePaths.add(safePath);
+    } else {
+      unscannedPaths.add(safePath);
+    }
+  }
+
+  const totalFilesWithPartialScannerCoverage = partialCoveragePaths.size;
+  const totalUnscannedFiles = unscannedPaths.size;
+
+  const secScannedCount = secResult?.summary.totalFilesScanned ?? 0;
+  // Files that failed in Secret Scanner but were successfully scanned by SAST
+  const sastOnlyScannedPaths = new Set([...sastScannedPaths].filter((p) => secErrorPaths.has(p)));
+  const allScannedUniquePaths = secScannedPaths.size > 0
+    ? new Set([...secScannedPaths, ...sastScannedPaths])
+    : null;
+
+  const totalScanned = allScannedUniquePaths
+    ? allScannedUniquePaths.size
+    : (secScannedCount + sastOnlyScannedPaths.size);
+
+  const totalSuccessfullyScanned = Math.max(0, totalScanned - totalFilesWithPartialScannerCoverage);
+  const intentionallyExcludedCount = secResult?.summary.intentionalSkippedCount ?? 0;
+  const totalDiscovered =
+    totalSuccessfullyScanned +
+    totalFilesWithPartialScannerCoverage +
+    totalUnscannedFiles +
+    intentionallyExcludedCount;
+
+  const coverage: ScanCoverageSummary = {
+    totalDiscovered,
+    totalSuccessfullyScanned,
+    intentionallyExcludedCount,
+    totalUnscannedFiles,
+    totalFilesWithPartialScannerCoverage,
+    incompleteDiagnosticsCount,
+    incompleteUniqueFilesCount,
+    totalScanned,
+    errorSkippedCount: incompleteUniqueFilesCount,
+    unreadableCount,
+    oversizedCount,
+    partialAnalysisCount,
+    incompleteFiles
+  };
+
+  // 7. Compute overall scan status and exit code
   const { scanStatus, exitCode } = determineUnifiedExitCode(
     depStatus,
     secStatus,
@@ -262,6 +460,7 @@ export async function runScan(
     severityCounts,
     scanStatus,
     durationMs,
+    coverage,
     scanners: {
       dependency: {
         name: 'Dependency Scanner',
@@ -386,6 +585,60 @@ export async function runScan(
     console.log();
     process.exitCode = exitCode;
     return unifiedResult;
+  }
+
+  // Display coverage diagnostics if any incomplete files occurred
+  if (summary.coverage && (scanStatus === 'PARTIAL' || summary.coverage.incompleteFiles.length > 0)) {
+    console.log(chalk.gray('──────────────────────────────────────────────────────────────────────'));
+    console.log(chalk.bold.yellow(' Scan Coverage Diagnostics:'));
+    console.log(
+      `  ${chalk.bold('Discovered:')} ${summary.coverage.totalDiscovered} files | ` +
+      `${chalk.bold('Successfully Scanned:')} ${chalk.green.bold(String(summary.coverage.totalSuccessfullyScanned))} files | ` +
+      `${chalk.bold('Partial Coverage:')} ${summary.coverage.totalFilesWithPartialScannerCoverage > 0 ? chalk.yellow.bold(String(summary.coverage.totalFilesWithPartialScannerCoverage)) : '0'} files | ` +
+      `${chalk.bold('Excluded (Policy):')} ${summary.coverage.intentionallyExcludedCount} files | ` +
+      `${chalk.bold('Unscanned:')} ${summary.coverage.totalUnscannedFiles > 0 ? chalk.yellow.bold(String(summary.coverage.totalUnscannedFiles)) : '0'} files`
+    );
+
+    if (summary.coverage.incompleteFiles.length > 0) {
+      console.log();
+      console.log(
+        chalk.bold(
+          `  Incomplete Files Breakdown (${summary.coverage.incompleteUniqueFilesCount} unique files, ${summary.coverage.incompleteDiagnosticsCount} diagnostics):`
+        )
+      );
+      summary.coverage.incompleteFiles.forEach((inc, idx) => {
+        let scannerTag = chalk.bgGray.white(` [${inc.scanner.toUpperCase()}] `);
+        if (inc.scanner === 'secret') {
+          scannerTag = chalk.bgHex('#7B1FA2').white.bold(' SECRET ');
+        } else if (inc.scanner === 'sast') {
+          scannerTag = chalk.bgHex('#D84315').white.bold(' SAST ');
+        }
+        console.log(`    ${chalk.bold(`${idx + 1}.`)} ${scannerTag} ${chalk.white.bold(inc.filePath)}`);
+        console.log(`       ${chalk.bold('Reason:')}  ${chalk.yellow(inc.reason)}${inc.details ? chalk.gray(` — ${inc.details}`) : ''}`);
+
+        let actionTip = '';
+        switch (inc.reason) {
+          case 'TOO_LARGE':
+            actionTip = 'File exceeds default 2 MB text scan limit. Add to .gitignore if this is generated data, build output, or third-party artifact.';
+            break;
+          case 'PERMISSION_DENIED':
+            actionTip = 'File or directory is unreadable due to filesystem permissions. Check read permissions for current user.';
+            break;
+          case 'READ_ERROR':
+            actionTip = 'I/O failure reading file content. Verify file integrity and filesystem status.';
+            break;
+          case 'PARTIAL_ANALYSIS':
+            actionTip = 'File contains syntax or parse diagnostics. Validate source code syntax with a linter or compiler.';
+            break;
+          case 'ENCODING_ERROR':
+            actionTip = 'File content could not be decoded as UTF-8. Convert file encoding to UTF-8.';
+            break;
+          default:
+            actionTip = 'Review file eligibility and scanner configuration.';
+        }
+        console.log(`       ${chalk.bold('Action:')}  ${chalk.cyan(actionTip)}`);
+      });
+    }
   }
 
   // Display findings breakdown and detailed list

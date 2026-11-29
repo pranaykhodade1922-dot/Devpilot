@@ -542,6 +542,45 @@ export async function runSecuritySast(
     )}`
   );
 
+  // Failure state (Exit Code 2)
+  if (summary.scanStatus === 'FAILED') {
+    console.log(chalk.gray('──────────────────────────────────────────────────────────────────────'));
+    console.log(
+      chalk.red.bold('✖ Scan Failed (Exit Code 2):') +
+        ' ' +
+        chalk.red('An unrecoverable error occurred during SAST scanning.')
+    );
+    console.log(
+      chalk.yellow('⚠ Caution: This scan could not be completed and must NOT be considered clean.')
+    );
+    console.log(chalk.gray('──────────────────────────────────────────────────────────────────────'));
+    console.log();
+    process.exitCode = exitCode;
+    return result;
+  }
+
+  // Partial notice (Exit Code 3)
+  if (summary.scanStatus === 'PARTIAL') {
+    console.log(chalk.gray('──────────────────────────────────────────────────────────────────────'));
+    console.log(
+      chalk.yellow.bold('⚠ Scan Partially Completed (Exit Code 3):') +
+        chalk.yellow(` ${summary.errorSkippedCount} file(s) could not be fully analyzed or had syntax errors.`)
+    );
+    console.log(
+      chalk.yellow('⚠ Caution: Some source files encountered syntax or read errors; this scan cannot be certified clean.')
+    );
+    const errorFiles = summary.skippedFiles.filter((f) => !f.isIntentionallyExcluded);
+    if (errorFiles.length > 0) {
+      console.log(chalk.yellow('  Incomplete / error files:'));
+      errorFiles.slice(0, 10).forEach((f) => {
+        console.log(chalk.yellow(`   - ${f.filePath} (${f.reason}${f.details ? `: ${f.details}` : ''})`));
+      });
+      if (errorFiles.length > 10) {
+        console.log(chalk.yellow(`   ... and ${errorFiles.length - 10} more`));
+      }
+    }
+  }
+
   if (summary.scanStatus === 'CLEAN') {
     console.log(chalk.gray('──────────────────────────────────────────────────────────────────────'));
     console.log(

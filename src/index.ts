@@ -58,6 +58,10 @@ export {
   CLI_VERSION,
   type PackageMetadata
 } from './utils/version.js';
+export {
+  toRelativePosixPath,
+  sanitizeErrorMessage
+} from './utils/sanitizer.js';
 export { getDoctorInfo, type DoctorResult } from './cli/commands/doctor.js';
 export {
   getAboutInfo,
@@ -72,7 +76,9 @@ export {
   type UnifiedScanResult,
   type UnifiedScanSummary,
   type ScannerStatusSummary,
-  type ScannerExecutionStatus
+  type ScannerExecutionStatus,
+  type IncompleteFileRecord,
+  type ScanCoverageSummary
 } from './cli/commands/scan.js';
 export {
   runSecurityDeps,

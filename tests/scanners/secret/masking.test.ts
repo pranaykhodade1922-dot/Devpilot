@@ -6,7 +6,7 @@ import {
   redactSecretFromLine
 } from '../../../src/scanners/secret/masking.js';
 
-describe('Zero-Leak Secret Masking', () => {
+describe('Secret Masking and Redaction', () => {
   describe('maskSecret()', () => {
     it('returns 8 asterisks for empty or falsy inputs', () => {
       expect(maskSecret('')).toBe('********');
